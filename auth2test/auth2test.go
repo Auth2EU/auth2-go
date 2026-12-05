@@ -155,18 +155,18 @@ func (is *Issuer) serveJWKS(w http.ResponseWriter) {
 func (is *Issuer) serveDiscovery(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"issuer":                                is.URL,
-		"authorization_endpoint":                is.URL + "/auth",
-		"token_endpoint":                        is.TokenEndpoint(),
-		"userinfo_endpoint":                     is.UserInfoEndpoint(),
-		"jwks_uri":                              is.JWKSURL(),
-		"device_authorization_endpoint":         is.URL + "/device_authorization",
-		"revocation_endpoint":                   is.URL + "/revoke",
-		"end_session_endpoint":                  is.URL + "/end_session",
-		"response_types_supported":              []string{"code"},
-		"code_challenge_methods_supported":      []string{"S256"},
-		"scopes_supported":                      []string{"openid", "profile", "email", "offline_access"},
-		"id_token_signing_alg_values_supported": verify.DefaultAlgorithms,
+		"issuer":                                         is.URL,
+		"authorization_endpoint":                         is.URL + "/auth",
+		"token_endpoint":                                 is.TokenEndpoint(),
+		"userinfo_endpoint":                              is.UserInfoEndpoint(),
+		"jwks_uri":                                       is.JWKSURL(),
+		"device_authorization_endpoint":                  is.URL + "/device_authorization",
+		"revocation_endpoint":                            is.URL + "/revoke",
+		"end_session_endpoint":                           is.URL + "/end_session",
+		"response_types_supported":                       []string{"code"},
+		"code_challenge_methods_supported":               []string{"S256"},
+		"scopes_supported":                               []string{"openid", "profile", "email", "offline_access"},
+		"id_token_signing_alg_values_supported":          verify.DefaultAlgorithms,
 		"authorization_response_iss_parameter_supported": true,
 	})
 }

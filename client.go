@@ -1,7 +1,9 @@
 // Package auth2 is a client for the Auth2 authorization server, for
 // applications that sign users in with it: discovery, the device
-// authorization grant (RFC 8628), refreshing and revoking tokens, and a
-// TokenSource that keeps an access token fresh.
+// authorization grant (RFC 8628), the authorization code grant with PKCE,
+// userinfo, refreshing and revoking tokens, a TokenSource that keeps an
+// access token fresh, machine clients (client credentials with
+// private_key_jwt, RFC 7523) and Auth2's Management API.
 //
 //	c := &auth2.Client{
 //		Issuer:   "https://id.auth2.eu/t/example",
@@ -12,8 +14,9 @@
 //	// show dev.UserCode and dev.VerificationURIComplete to the user
 //	tok, err := c.PollDevice(ctx, dev)
 //
-// It uses only the standard library and knows nothing about the application.
-// APIs that receive the tokens verify them with the verify package.
+// It knows nothing about the application. APIs that receive the tokens verify
+// them with the verify package; web applications sign users in with the
+// signin package, which builds on this one.
 package auth2
 
 import (
@@ -68,11 +71,24 @@ type Client struct {
 
 // Metadata is the part of the tenant's discovery document this package uses.
 type Metadata struct {
-	Issuer                      string `json:"issuer"`
-	TokenEndpoint               string `json:"token_endpoint"`
-	DeviceAuthorizationEndpoint string `json:"device_authorization_endpoint"`
-	RevocationEndpoint          string `json:"revocation_endpoint"`
+	Issuer                      string   `json:"issuer"`
+	AuthorizationEndpoint       string   `json:"authorization_endpoint"`
+	TokenEndpoint               string   `json:"token_endpoint"`
+	UserInfoEndpoint            string   `json:"userinfo_endpoint"`
+	JWKSURI                     string   `json:"jwks_uri"`
+	DeviceAuthorizationEndpoint string   `json:"device_authorization_endpoint"`
+	RevocationEndpoint          string   `json:"revocation_endpoint"`
+	EndSessionEndpoint          string   `json:"end_session_endpoint"`
+	ScopesSupported             []string `json:"scopes_supported"`
+	IDTokenSigningAlgs          []string `json:"id_token_signing_alg_values_supported"`
+	// IssParameterSupported: the server names itself in every authorization
+	// response (RFC 9207). Auth2 does.
+	IssParameterSupported bool `json:"authorization_response_iss_parameter_supported"`
 }
+
+// IssuerID is the issuer identifier the client expects: Issuer without a
+// trailing slash.
+func (c *Client) IssuerID() string { return strings.TrimRight(c.Issuer, "/") }
 
 // Error is an error answer of the authorization server (RFC 6749 §5.2).
 type Error struct {
@@ -123,7 +139,7 @@ func (c *Client) Metadata(ctx context.Context) (*Metadata, error) {
 	if c.meta != nil {
 		return c.meta, nil
 	}
-	u := strings.TrimRight(c.Issuer, "/") + "/.well-known/openid-configuration"
+	u := c.IssuerID() + "/.well-known/openid-configuration"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, fmt.Errorf("discovery: %w", err)
@@ -143,6 +159,11 @@ func (c *Client) Metadata(ctx context.Context) (*Metadata, error) {
 	var m Metadata
 	if err := json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&m); err != nil {
 		return nil, fmt.Errorf("discovery: %w", err)
+	}
+	// The document must be about the issuer that was asked for (OpenID
+	// Connect Discovery §4.3), or tokens would be checked against another.
+	if m.Issuer != c.IssuerID() {
+		return nil, fmt.Errorf("discovery: %s names issuer %q, not %q", u, m.Issuer, c.IssuerID())
 	}
 	if m.TokenEndpoint == "" {
 		return nil, fmt.Errorf("discovery: %s has no token endpoint", u)
@@ -263,6 +284,12 @@ func (c *Client) StartDevice(ctx context.Context, r DeviceRequest) (*DeviceAuth,
 // Token is the token endpoint's answer.
 type Token struct {
 	AccessToken string `json:"access_token"`
+	// TokenType is "Bearer".
+	TokenType string `json:"token_type"`
+	// IDToken is the raw ID token, in the answer to an authorization code
+	// (and to a refresh, when the openid scope was granted). Verify it
+	// before use; the signin package does.
+	IDToken string `json:"id_token"`
 	// RefreshToken is empty when the server issued none. Auth2 rotates
 	// refresh tokens: after a refresh, the new one replaces the old.
 	RefreshToken string `json:"refresh_token"`
@@ -345,4 +372,72 @@ func (c *Client) Revoke(ctx context.Context, refreshToken string) error {
 	form.Set("token", refreshToken)
 	form.Set("token_type_hint", "refresh_token")
 	return c.post(ctx, meta.RevocationEndpoint, form, nil)
+}
+
+// ExchangeCode redeems an authorization code (RFC 6749 §4.1.3) with its PKCE
+// verifier (RFC 7636). redirectURI must be the one the authorization request
+// named, and resource the API it named (RFC 8707; "" leaves it out, whatever
+// the client's Resource). The client authenticates as a public client
+// (client_id only), as Auth2's interactive applications do.
+//
+// The ID token in the answer is not verified here; see the signin package.
+func (c *Client) ExchangeCode(ctx context.Context, code, verifier, redirectURI, resource string) (*Token, error) {
+	meta, err := c.Metadata(ctx)
+	if err != nil {
+		return nil, err
+	}
+	form := c.form(false)
+	if resource != "" {
+		form.Set("resource", resource)
+	}
+	form.Set("grant_type", "authorization_code")
+	form.Set("code", code)
+	form.Set("code_verifier", verifier)
+	form.Set("redirect_uri", redirectURI)
+	var tok Token
+	if err := c.post(ctx, meta.TokenEndpoint, form, &tok); err != nil {
+		return nil, err
+	}
+	if tok.AccessToken == "" {
+		return nil, errors.New("authorization server: the token answer has no access token")
+	}
+	if tok.TokenType != "" && !strings.EqualFold(tok.TokenType, "Bearer") {
+		return nil, fmt.Errorf("authorization server: unexpected token type %q", tok.TokenType)
+	}
+	return &tok, nil
+}
+
+// UserInfo fetches the claims of the user an access token was issued for
+// from the userinfo endpoint and decodes them into v. Callers must check
+// that the answer's sub is the user they expect (the signin package does).
+func (c *Client) UserInfo(ctx context.Context, accessToken string, v any) error {
+	meta, err := c.Metadata(ctx)
+	if err != nil {
+		return err
+	}
+	if meta.UserInfoEndpoint == "" {
+		return errors.New("discovery: the authorization server has no userinfo endpoint")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, meta.UserInfoEndpoint, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Accept", "application/json")
+	if c.UserAgent != "" {
+		req.Header.Set("User-Agent", c.UserAgent)
+	}
+	res, err := c.client().Do(req)
+	if err != nil {
+		return fmt.Errorf("userinfo: %w", err)
+	}
+	defer res.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("userinfo: HTTP %d", res.StatusCode)
+	}
+	if ct := res.Header.Get("Content-Type"); ct != "" && !strings.HasPrefix(ct, "application/json") {
+		return fmt.Errorf("userinfo: unexpected content type %q", ct)
+	}
+	return json.Unmarshal(body, v)
 }
