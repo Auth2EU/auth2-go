@@ -1,7 +1,8 @@
-// Package verify verifies access tokens issued by Auth2, for the APIs
-// (resource servers) that receive them: it loads the tenant's signing keys
-// and checks a token's signature, type, issuer, audience, lifetime and
-// tenant.
+// Package verify verifies tokens issued by Auth2: access tokens, for the APIs
+// (resource servers) that receive them, and ID tokens, for the applications
+// that sign users in. It loads the tenant's signing keys (Ed25519, RSA and
+// ML-DSA) and checks a token's signature, type, issuer, audience, lifetime
+// and tenant.
 //
 //	v := &verify.Verifier{
 //		Issuer:   "https://id.auth2.eu/t/example",
@@ -10,24 +11,39 @@
 //	}
 //	tok, err := v.Verify(ctx, bearer)
 //
-// What the scopes mean is up to the API.
+// Middleware does the same for every request of an http.Handler and answers
+// as RFC 6750 asks. What the scopes mean is up to the API.
 package verify
 
 import (
 	"context"
+	"crypto"
 	"crypto/ed25519"
+	"crypto/mldsa"
+	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 )
 
-// JWKS fetches and caches the authorization server's Ed25519 signing keys.
+// PublicKey is a verification key from the key set, with the one algorithm it
+// may be used with.
+type PublicKey struct {
+	// Alg is the JWS algorithm: AlgEdDSA, AlgRS256 or an ML-DSA algorithm.
+	Alg string
+	// Key is an ed25519.PublicKey, a *rsa.PublicKey or a *mldsa.PublicKey.
+	Key crypto.PublicKey
+}
+
+// JWKS fetches and caches the authorization server's signing keys: Ed25519
+// (OKP), RSA and ML-DSA (AKP) keys. Keys of other types are skipped.
 //
 //   - A key that is cached is returned at once; no request waits for Auth2.
 //     Once the keys are older than TTL they are refetched in the background.
@@ -49,7 +65,7 @@ type JWKS struct {
 	FetchTimeout time.Duration
 
 	mu       sync.Mutex
-	keys     map[string]ed25519.PublicKey
+	keys     map[string]PublicKey
 	fetched  time.Time // when keys were fetched
 	tried    time.Time // when the last fetch started
 	lastErr  error     // why the last finished fetch failed; nil when it worked
@@ -91,7 +107,7 @@ var ErrKeysUnavailable = errors.New("signing keys are unavailable")
 // Key returns the public key with id kid. It fails with ErrUnknownKey when
 // the loaded key set does not have it, and with an error wrapping
 // ErrKeysUnavailable when the keys cannot be loaded.
-func (j *JWKS) Key(ctx context.Context, kid string) (ed25519.PublicKey, error) {
+func (j *JWKS) Key(ctx context.Context, kid string) (PublicKey, error) {
 	j.mu.Lock()
 	now := time.Now()
 	usable := j.keys != nil && (j.MaxAge <= 0 || now.Sub(j.fetched) <= j.MaxAge)
@@ -112,29 +128,29 @@ func (j *JWKS) Key(ctx context.Context, kid string) (ed25519.PublicKey, error) {
 		lastErr := j.lastErr
 		j.mu.Unlock()
 		if usable && lastErr == nil {
-			return nil, ErrUnknownKey
+			return PublicKey{}, ErrUnknownKey
 		}
 		if lastErr == nil {
 			lastErr = errors.New("the keys are too old")
 		}
-		return nil, fmt.Errorf("%w: %w", ErrKeysUnavailable, lastErr)
+		return PublicKey{}, fmt.Errorf("%w: %w", ErrKeysUnavailable, lastErr)
 	}
 	j.mu.Unlock()
 
 	select {
 	case <-call.done:
 	case <-ctx.Done():
-		return nil, fmt.Errorf("%w: %w", ErrKeysUnavailable, ctx.Err())
+		return PublicKey{}, fmt.Errorf("%w: %w", ErrKeysUnavailable, ctx.Err())
 	}
 	if call.err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrKeysUnavailable, call.err)
+		return PublicKey{}, fmt.Errorf("%w: %w", ErrKeysUnavailable, call.err)
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if key, ok := j.keys[kid]; ok {
 		return key, nil
 	}
-	return nil, ErrUnknownKey
+	return PublicKey{}, ErrUnknownKey
 }
 
 // refreshLocked returns the fetch in progress, starting one unless the last
@@ -175,12 +191,69 @@ type jwk struct {
 	Kty string `json:"kty"`
 	Crv string `json:"crv"`
 	Kid string `json:"kid"`
-	X   string `json:"x"`
+	X   string `json:"x"`   // OKP
+	N   string `json:"n"`   // RSA
+	E   string `json:"e"`   // RSA
+	Pub string `json:"pub"` // AKP (RFC 9964)
 	Use string `json:"use"`
 	Alg string `json:"alg"`
 }
 
-func (j *JWKS) fetch(ctx context.Context) (map[string]ed25519.PublicKey, error) {
+// minRSABits is the smallest RSA modulus accepted (RFC 7518 §3.3).
+const minRSABits = 2048
+
+// publicKey reads one JWK. ok is false for keys that are not signing keys of
+// a supported type, or whose alg does not fit their type.
+func (k jwk) publicKey() (PublicKey, bool) {
+	if k.Kid == "" || (k.Use != "" && k.Use != "sig") {
+		return PublicKey{}, false
+	}
+	enc := base64.RawURLEncoding
+	switch k.Kty {
+	case "OKP":
+		if k.Crv != "Ed25519" || (k.Alg != "" && k.Alg != AlgEdDSA) {
+			return PublicKey{}, false
+		}
+		x, err := enc.DecodeString(k.X)
+		if err != nil || len(x) != ed25519.PublicKeySize {
+			return PublicKey{}, false
+		}
+		return PublicKey{Alg: AlgEdDSA, Key: ed25519.PublicKey(x)}, true
+	case "RSA":
+		if k.Alg != "" && k.Alg != AlgRS256 {
+			return PublicKey{}, false
+		}
+		n, err1 := enc.DecodeString(k.N)
+		e, err2 := enc.DecodeString(k.E)
+		if err1 != nil || err2 != nil || len(e) == 0 || len(e) > 4 {
+			return PublicKey{}, false
+		}
+		pub := &rsa.PublicKey{N: new(big.Int).SetBytes(n), E: int(new(big.Int).SetBytes(e).Int64())}
+		if pub.N.BitLen() < minRSABits || pub.E < 3 || pub.E%2 == 0 {
+			return PublicKey{}, false
+		}
+		return PublicKey{Alg: AlgRS256, Key: pub}, true
+	case "AKP":
+		// The algorithm is part of an AKP key: it says which parameter set
+		// the key is for.
+		params, ok := mldsaParams(k.Alg)
+		if !ok {
+			return PublicKey{}, false
+		}
+		raw, err := enc.DecodeString(k.Pub)
+		if err != nil || len(raw) != params.PublicKeySize() {
+			return PublicKey{}, false
+		}
+		pub, err := mldsa.NewPublicKey(params, raw)
+		if err != nil {
+			return PublicKey{}, false
+		}
+		return PublicKey{Alg: k.Alg, Key: pub}, true
+	}
+	return PublicKey{}, false
+}
+
+func (j *JWKS) fetch(ctx context.Context) (map[string]PublicKey, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, j.URL, nil)
 	if err != nil {
 		return nil, err
@@ -200,19 +273,26 @@ func (j *JWKS) fetch(ctx context.Context) (map[string]ed25519.PublicKey, error) 
 	if err := json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&set); err != nil {
 		return nil, fmt.Errorf("decode jwks: %w", err)
 	}
-	keys := map[string]ed25519.PublicKey{}
+	keys := map[string]PublicKey{}
+	dup := map[string]bool{}
 	for _, k := range set.Keys {
-		if k.Kty != "OKP" || k.Crv != "Ed25519" || k.Kid == "" || (k.Use != "" && k.Use != "sig") {
+		pub, ok := k.publicKey()
+		if !ok {
 			continue
 		}
-		x, err := base64.RawURLEncoding.DecodeString(k.X)
-		if err != nil || len(x) != ed25519.PublicKeySize {
+		if _, seen := keys[k.Kid]; seen {
+			// Two keys with one id: neither can be told apart, so neither
+			// is used.
+			dup[k.Kid] = true
 			continue
 		}
-		keys[k.Kid] = ed25519.PublicKey(x)
+		keys[k.Kid] = pub
+	}
+	for kid := range dup {
+		delete(keys, kid)
 	}
 	if len(keys) == 0 {
-		return nil, errors.New("jwks has no Ed25519 signing keys")
+		return nil, errors.New("jwks has no usable signing keys")
 	}
 	return keys, nil
 }

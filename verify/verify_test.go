@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
-	"github.com/google/uuid"
 	"github.com/Auth2EU/auth2-go/auth2test"
 	"github.com/Auth2EU/auth2-go/verify"
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 )
 
 func newVerifier(is *auth2test.Issuer) (*verify.Verifier, *verify.JWKS) {

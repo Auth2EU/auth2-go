@@ -2,7 +2,6 @@ package verify
 
 import (
 	"context"
-	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -23,6 +22,10 @@ type AccessToken struct {
 	// Email is the token's email claim (lowercased), present when the email
 	// scope was granted.
 	Email string
+	// Expires is when the token expires.
+	Expires time.Time
+	// Alg is the algorithm the token was signed with.
+	Alg string
 }
 
 // HasScope reports whether the token grants scope.
@@ -56,10 +59,10 @@ type claims struct {
 
 // KeySource returns the public key for a key id; *JWKS implements it.
 type KeySource interface {
-	Key(ctx context.Context, kid string) (ed25519.PublicKey, error)
+	Key(ctx context.Context, kid string) (PublicKey, error)
 }
 
-// Verifier validates access tokens.
+// Verifier validates access tokens (RFC 9068).
 type Verifier struct {
 	// Issuer is the tenant's issuer identifier, e.g.
 	// https://id.auth2.eu/t/example, without a trailing slash.
@@ -71,6 +74,10 @@ type Verifier struct {
 	// TenantID, when set, is the Auth2 tenant the token's tid claim must
 	// name. The issuer check already separates tenants; this pins it.
 	TenantID uuid.UUID
+	// Algorithms are the signature algorithms accepted; empty means
+	// DefaultAlgorithms. An API that has chosen ML-DSA in Auth2 can list only
+	// that algorithm, so a token signed any other way is refused.
+	Algorithms []string
 }
 
 // ErrWrongTenant means the token is for another Auth2 tenant.
@@ -78,23 +85,55 @@ var ErrWrongTenant = errors.New("token is for another tenant")
 
 const leeway = 30 * time.Second
 
-// Verify checks the token's signature, type, issuer, audience, lifetime and
-// tenant and returns its content. An error wrapping ErrKeysUnavailable means
-// the token could not be judged; any other error means it is invalid.
-func (v *Verifier) Verify(ctx context.Context, raw string) (*AccessToken, error) {
-	var c claims
-	_, err := jwt.ParseWithClaims(raw, &c, func(t *jwt.Token) (any, error) {
+// MaxTokenSize is the longest token accepted, in bytes. An ML-DSA-87
+// signature alone is over 6 kB once encoded.
+const MaxTokenSize = 16 << 10
+
+// keyFunc looks up the token's key and checks that the key is for the
+// algorithm the token names, so that a key can never be used with another
+// algorithm than its own.
+func keyFunc(ctx context.Context, keys KeySource, typeOK func(string) bool) jwt.Keyfunc {
+	return func(t *jwt.Token) (any, error) {
 		typ, _ := t.Header["typ"].(string)
-		if !strings.EqualFold(typ, "at+jwt") && !strings.EqualFold(typ, "application/at+jwt") {
-			return nil, errors.New("not an access token")
+		if !typeOK(typ) {
+			return nil, errors.New("wrong token type")
 		}
 		kid, _ := t.Header["kid"].(string)
 		if kid == "" {
 			return nil, errors.New("token has no key id")
 		}
-		return v.Keys.Key(ctx, kid)
-	},
-		jwt.WithValidMethods([]string{"EdDSA"}),
+		if keys == nil {
+			return nil, errors.New("verifier has no key source")
+		}
+		k, err := keys.Key(ctx, kid)
+		if err != nil {
+			return nil, err
+		}
+		if k.Alg != t.Method.Alg() {
+			return nil, errors.New("the key is for another algorithm")
+		}
+		return k.Key, nil
+	}
+}
+
+// isAccessTokenType reports whether typ is the RFC 9068 access token type.
+func isAccessTokenType(typ string) bool {
+	return strings.EqualFold(typ, "at+jwt") || strings.EqualFold(typ, "application/at+jwt")
+}
+
+// Verify checks the token's signature, type, issuer, audience, lifetime and
+// tenant and returns its content. An error wrapping ErrKeysUnavailable means
+// the token could not be judged; any other error means it is invalid.
+func (v *Verifier) Verify(ctx context.Context, raw string) (*AccessToken, error) {
+	if len(raw) > MaxTokenSize {
+		return nil, errors.New("token is too long")
+	}
+	if v.Issuer == "" || v.Audience == "" {
+		return nil, errors.New("verifier has no issuer or audience")
+	}
+	var c claims
+	tok, err := jwt.ParseWithClaims(raw, &c, keyFunc(ctx, v.Keys, isAccessTokenType),
+		jwt.WithValidMethods(algorithms(v.Algorithms)),
 		jwt.WithIssuer(v.Issuer),
 		jwt.WithAudience(v.Audience),
 		jwt.WithExpirationRequired(),
@@ -105,7 +144,8 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (*AccessToken, error)
 		return nil, err
 	}
 
-	t := &AccessToken{ClientID: c.ClientID, Scopes: c.Scope, Email: strings.ToLower(strings.TrimSpace(c.Email))}
+	t := &AccessToken{ClientID: c.ClientID, Scopes: c.Scope, Email: strings.ToLower(strings.TrimSpace(c.Email)),
+		Expires: c.ExpiresAt.Time, Alg: tok.Method.Alg()}
 	if t.Subject, err = uuid.Parse(c.Subject); err != nil {
 		return nil, errors.New("invalid sub claim")
 	}
