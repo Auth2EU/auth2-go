@@ -17,8 +17,11 @@ type AccessToken struct {
 	Subject  uuid.UUID // the user who approved the grant
 	TenantID uuid.UUID
 	ClientID string // the application the token was issued to
-	GrantID  uuid.UUID
-	Scopes   []string
+	// GrantID is the user's grant the token was issued under. It is uuid.Nil
+	// for a machine token (client credentials), which has no user: see
+	// IsMachine.
+	GrantID uuid.UUID
+	Scopes  []string
 	// Email is the token's email claim (lowercased), present when the email
 	// scope was granted.
 	Email string
@@ -26,6 +29,13 @@ type AccessToken struct {
 	Expires time.Time
 	// Alg is the algorithm the token was signed with.
 	Alg string
+}
+
+// IsMachine reports whether the token was issued to an application for
+// itself (the client credentials grant) rather than for a user. Such a token
+// has no grant, and its Subject is the application's client id.
+func (t *AccessToken) IsMachine() bool {
+	return t.GrantID == uuid.Nil && t.Subject.String() == t.ClientID
 }
 
 // HasScope reports whether the token grants scope.
@@ -94,8 +104,8 @@ const MaxTokenSize = 16 << 10
 // algorithm than its own.
 func keyFunc(ctx context.Context, keys KeySource, typeOK func(string) bool) jwt.Keyfunc {
 	return func(t *jwt.Token) (any, error) {
-		typ, _ := t.Header["typ"].(string)
-		if !typeOK(typ) {
+		typ, isString := t.Header["typ"].(string)
+		if (!isString && t.Header["typ"] != nil) || !typeOK(typ) {
 			return nil, errors.New("wrong token type")
 		}
 		kid, _ := t.Header["kid"].(string)
@@ -110,6 +120,11 @@ func keyFunc(ctx context.Context, keys KeySource, typeOK func(string) bool) jwt.
 			return nil, err
 		}
 		if k.Alg != t.Method.Alg() {
+			return nil, errors.New("the key is for another algorithm")
+		}
+		if _, ours := t.Method.(*SigningMethodMLDSA); IsMLDSA(k.Alg) && !ours {
+			// Another package registered this name; only our method is
+			// known to check the parameter set.
 			return nil, errors.New("the key is for another algorithm")
 		}
 		return k.Key, nil
@@ -152,11 +167,17 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (*AccessToken, error)
 	if t.TenantID, err = uuid.Parse(c.TenantID); err != nil {
 		return nil, errors.New("invalid tid claim")
 	}
-	if t.GrantID, err = uuid.Parse(c.GrantID); err != nil {
-		return nil, errors.New("invalid grant_id claim")
-	}
 	if t.ClientID == "" {
 		return nil, errors.New("missing client_id claim")
+	}
+	if c.GrantID != "" {
+		if t.GrantID, err = uuid.Parse(c.GrantID); err != nil || t.GrantID == uuid.Nil {
+			return nil, errors.New("invalid grant_id claim")
+		}
+	} else if t.Subject.String() != t.ClientID {
+		// Only a machine token, whose subject is the client itself, comes
+		// without a grant.
+		return nil, errors.New("missing grant_id claim")
 	}
 	if v.TenantID != uuid.Nil && t.TenantID != v.TenantID {
 		return nil, ErrWrongTenant

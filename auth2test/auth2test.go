@@ -166,7 +166,7 @@ func (is *Issuer) serveDiscovery(w http.ResponseWriter) {
 		"response_types_supported":                       []string{"code"},
 		"code_challenge_methods_supported":               []string{"S256"},
 		"scopes_supported":                               []string{"openid", "profile", "email", "offline_access"},
-		"id_token_signing_alg_values_supported":          verify.DefaultAlgorithms,
+		"id_token_signing_alg_values_supported":          verify.DefaultAlgorithms(),
 		"authorization_response_iss_parameter_supported": true,
 	})
 }
@@ -317,6 +317,9 @@ type Claims struct {
 	// Alg is the signature algorithm; "" is EdDSA. RS256 and ML-DSA need
 	// EnableRS256 or EnableMLDSA first.
 	Alg string
+	// Machine makes a client credentials token, as Auth2 issues to an
+	// application for itself: no grant_id, and the subject is the client id.
+	Machine bool
 	// Mutate can change the claims map before signing.
 	Mutate func(map[string]any)
 	// Key signs instead of the current Ed25519 key.
@@ -326,10 +329,16 @@ type Claims struct {
 // Token signs an access token.
 func (is *Issuer) Token(c Claims) string {
 	now := time.Now()
+	if c.Machine {
+		if c.ClientID == "" {
+			c.ClientID = uuid.NewString()
+		}
+		c.Subject = uuid.MustParse(c.ClientID)
+	}
 	if c.Subject == uuid.Nil {
 		c.Subject = uuid.New()
 	}
-	if c.GrantID == uuid.Nil {
+	if c.GrantID == uuid.Nil && !c.Machine {
 		c.GrantID = uuid.New()
 	}
 	if c.ClientID == "" {
@@ -350,7 +359,10 @@ func (is *Issuer) Token(c Claims) string {
 	claims := jwt.MapClaims{
 		"iss": c.Issuer, "sub": c.Subject.String(), "aud": c.Audience,
 		"exp": c.Expires.Unix(), "iat": now.Unix(), "nbf": now.Unix(), "jti": uuid.NewString(),
-		"scope": c.Scope, "client_id": c.ClientID, "tid": is.TenantID.String(), "grant_id": c.GrantID.String(),
+		"scope": c.Scope, "client_id": c.ClientID, "tid": is.TenantID.String(),
+	}
+	if !c.Machine {
+		claims["grant_id"] = c.GrantID.String()
 	}
 	if c.Email != "" {
 		claims["email"] = c.Email

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Auth2EU/auth2-go"
 	"github.com/Auth2EU/auth2-go/auth2test"
@@ -279,7 +280,7 @@ func TestUserInfo(t *testing.T) {
 
 func TestLogoutURL(t *testing.T) {
 	f, s, _ := setup(t, "http://localhost/auth/callback")
-	u, err := s.LogoutURL(context.Background(), "idt", "http://localhost/", "st")
+	u, err := s.LogoutURL(context.Background(), signin.Logout{IDTokenHint: "idt", PostLogoutRedirect: "http://localhost/", State: "st"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,6 +313,56 @@ func TestNewChecksConfig(t *testing.T) {
 	for _, redirect := range []string{"", "/auth/callback", "javascript:alert(1)", "https://app.example/cb#x"} {
 		if _, err := signin.New(signin.Config{Client: c, RedirectURL: redirect}); err == nil {
 			t.Errorf("%q accepted", redirect)
+		}
+	}
+	for _, name := range []string{"bad name;", "a=b", "é"} {
+		if _, err := signin.New(signin.Config{Client: c, RedirectURL: "https://app.example/cb", CookieName: name}); err == nil {
+			t.Errorf("cookie name %q accepted", name)
+		}
+	}
+}
+
+// A sign-in that asked for max_age needs an ID token with a recent
+// auth_time, whatever the user did to the request on the way.
+func TestSignInMaxAge(t *testing.T) {
+	f, s, b := setup(t, "https://app.example/auth/callback")
+	for name, authTime := range map[string]any{"missing": nil, "too old": time.Now().Add(-time.Hour).Unix()} {
+		f.mu.Lock()
+		f.idMutate = func(m map[string]any) {
+			delete(m, "auth_time")
+			if authTime != nil {
+				m["auth_time"] = authTime
+			}
+		}
+		f.mu.Unlock()
+		q := f.authorize(t, start(t, s, b, signin.Request{MaxAge: 5 * time.Minute}))
+		if _, err := finish(t, s, b, q); !errors.Is(err, signin.ErrAuthTime) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	f.mu.Lock()
+	f.idMutate = func(m map[string]any) { m["auth_time"] = time.Now().Add(-time.Minute).Unix() }
+	f.mu.Unlock()
+	u := start(t, s, b, signin.Request{MaxAge: 5 * time.Minute})
+	if q, _ := url.Parse(u); q.Query().Get("max_age") != "300" {
+		t.Fatalf("max_age: %s", u)
+	}
+	if _, err := finish(t, s, b, f.authorize(t, u)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Flow cookies stay small, whatever ReturnTo holds.
+func TestFlowCookieSize(t *testing.T) {
+	_, s, b := setup(t, "https://app.example/auth/callback")
+	for _, ret := range []string{"/" + strings.Repeat("&", 1023), "/" + strings.Repeat("ø", 511)} {
+		w := b.do(t, func(w http.ResponseWriter, r *http.Request) {
+			if err := s.Start(w, r, signin.Request{ReturnTo: ret}); err != nil {
+				t.Fatal(err)
+			}
+		}, "/auth/login")
+		if n := len(w.Header().Get("Set-Cookie")); n > 2300 {
+			t.Errorf("Set-Cookie of %d bytes", n)
 		}
 	}
 }

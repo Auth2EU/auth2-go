@@ -56,7 +56,7 @@ mux.HandleFunc("GET /auth/callback", func(w http.ResponseWriter, r *http.Request
 ```
 
 The frontend needs no Auth2 code: a link to `/auth/login`, and a `POST` to your own logout route.
-For logout from Auth2 too, redirect to `s.LogoutURL(...)`.
+For logout from Auth2 too, redirect to `s.LogoutURL(ctx, signin.Logout{...})`.
 
 ## Protecting an API
 
@@ -71,6 +71,7 @@ mux.Handle("/v1/", mw.Handler(verify.RequireScope("example:read")(api)))
 
 // In a handler:
 tok := verify.FromContext(r.Context()) // tok.Subject, tok.Scopes, tok.ClientID …
+// Machine tokens (client credentials) have no GrantID; tok.IsMachine() tells them apart.
 ```
 
 ## Command-line tools and devices

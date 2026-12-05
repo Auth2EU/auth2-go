@@ -22,15 +22,17 @@ const (
 	AlgMLDSA87 = "ML-DSA-87"
 )
 
-// DefaultAlgorithms are the algorithms accepted when a verifier names none:
-// every algorithm Auth2 signs with. Keys still come only from the issuer's
-// key set, and each key is used only with its own algorithm.
-var DefaultAlgorithms = []string{AlgEdDSA, AlgRS256, AlgMLDSA44, AlgMLDSA65, AlgMLDSA87}
+// DefaultAlgorithms returns the algorithms accepted when a verifier names
+// none: every algorithm Auth2 signs with. Keys still come only from the
+// issuer's key set, and each key is used only with its own algorithm.
+func DefaultAlgorithms() []string {
+	return []string{AlgEdDSA, AlgRS256, AlgMLDSA44, AlgMLDSA65, AlgMLDSA87}
+}
 
 // algorithms returns the allowed list, or DefaultAlgorithms when empty.
 func algorithms(allowed []string) []string {
 	if len(allowed) == 0 {
-		return DefaultAlgorithms
+		return DefaultAlgorithms()
 	}
 	return slices.Clone(allowed)
 }
@@ -70,9 +72,15 @@ var (
 	SigningMethodMLDSA87 = &SigningMethodMLDSA{AlgMLDSA87, mldsa.MLDSA87()}
 )
 
+// init registers the ML-DSA methods with golang-jwt, unless the program has
+// registered methods of those names already. Verification does not depend on
+// the registry's choice: a key is used only if the token's method is an
+// *SigningMethodMLDSA of the key's parameter set (see keyFunc).
 func init() {
 	for _, m := range []*SigningMethodMLDSA{SigningMethodMLDSA44, SigningMethodMLDSA65, SigningMethodMLDSA87} {
-		jwt.RegisterSigningMethod(m.alg, func() jwt.SigningMethod { return m })
+		if jwt.GetSigningMethod(m.alg) == nil {
+			jwt.RegisterSigningMethod(m.alg, func() jwt.SigningMethod { return m })
+		}
 	}
 }
 

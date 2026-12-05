@@ -92,6 +92,8 @@ func TestVerifyRejects(t *testing.T) {
 		"id token":         is.Token(auth2test.Claims{Type: "JWT"}),
 		"unknown key":      is.Token(auth2test.Claims{Key: otherKey}),
 		"no grant":         is.Token(auth2test.Claims{Mutate: func(m map[string]any) { delete(m, "grant_id") }}),
+		"nil grant":        is.Token(auth2test.Claims{Mutate: func(m map[string]any) { m["grant_id"] = uuid.Nil.String() }}),
+		"machine, bad sub": is.Token(auth2test.Claims{Machine: true, Mutate: func(m map[string]any) { m["sub"] = uuid.NewString() }}),
 		"bad tenant":       is.Token(auth2test.Claims{Mutate: func(m map[string]any) { m["tid"] = "x" }}),
 		"no client":        is.Token(auth2test.Claims{Mutate: func(m map[string]any) { delete(m, "client_id") }}),
 		"no exp":           is.Token(auth2test.Claims{Mutate: func(m map[string]any) { delete(m, "exp") }}),
@@ -351,5 +353,23 @@ func TestJWKSMaxAgeAndWithdrawnKeys(t *testing.T) {
 	}
 	if _, err := v.Verify(context.Background(), old); !errors.Is(err, verify.ErrUnknownKey) {
 		t.Fatalf("token signed with a withdrawn key: %v", err)
+	}
+}
+
+// A client credentials token has no grant, and its subject is the client.
+func TestVerifyMachineToken(t *testing.T) {
+	is := auth2test.New(t)
+	v, _ := newVerifier(is)
+	client := uuid.NewString()
+	p, err := v.Verify(context.Background(), is.Token(auth2test.Claims{Machine: true, ClientID: client, Scope: "reports:read"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.IsMachine() || p.GrantID != uuid.Nil || p.Subject.String() != client {
+		t.Fatalf("got %+v", p)
+	}
+	user, err := v.Verify(context.Background(), is.Token(auth2test.Claims{}))
+	if err != nil || user.IsMachine() {
+		t.Fatalf("user token: %v machine=%v", err, user != nil && user.IsMachine())
 	}
 }

@@ -27,7 +27,8 @@ func TestDiscoveryIssuerMustMatch(t *testing.T) {
 func TestExchangeCode(t *testing.T) {
 	s, c := newServer(t)
 	s.answers = []answer{{200, map[string]any{"access_token": "a", "token_type": "Bearer", "id_token": "i", "expires_in": 60}}}
-	tok, err := c.ExchangeCode(context.Background(), "code-1", "verifier-1", "https://app/cb", "https://api.example.test")
+	tok, err := c.ExchangeCode(context.Background(), auth2.CodeExchange{
+		Code: "code-1", Verifier: "verifier-1", RedirectURI: "https://app/cb", Resource: "https://api.example.test"})
 	if err != nil || tok.IDToken != "i" {
 		t.Fatalf("%v %v", tok, err)
 	}
@@ -37,7 +38,7 @@ func TestExchangeCode(t *testing.T) {
 		t.Errorf("form = %v", f)
 	}
 	s.answers = []answer{{200, map[string]any{"access_token": "a", "token_type": "DPoP"}}}
-	if _, err := c.ExchangeCode(context.Background(), "c", "v", "https://app/cb", ""); err == nil {
+	if _, err := c.ExchangeCode(context.Background(), auth2.CodeExchange{Code: "c", Verifier: "v", RedirectURI: "https://app/cb"}); err == nil {
 		t.Error("accepted a DPoP token type")
 	}
 	if s.forms[1].Has("resource") {

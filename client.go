@@ -374,26 +374,37 @@ func (c *Client) Revoke(ctx context.Context, refreshToken string) error {
 	return c.post(ctx, meta.RevocationEndpoint, form, nil)
 }
 
-// ExchangeCode redeems an authorization code (RFC 6749 §4.1.3) with its PKCE
-// verifier (RFC 7636). redirectURI must be the one the authorization request
-// named, and resource the API it named (RFC 8707; "" leaves it out, whatever
-// the client's Resource). The client authenticates as a public client
-// (client_id only), as Auth2's interactive applications do.
+// CodeExchange is an authorization code to redeem, with what the
+// authorization request that got it named.
+type CodeExchange struct {
+	Code string
+	// Verifier is the PKCE code verifier (RFC 7636).
+	Verifier string
+	// RedirectURI must be the one the authorization request named.
+	RedirectURI string
+	// Resource is the API the request named (RFC 8707); "" leaves it out,
+	// whatever the client's Resource.
+	Resource string
+}
+
+// ExchangeCode redeems an authorization code (RFC 6749 §4.1.3). The client
+// authenticates as a public client (client_id only), as Auth2's interactive
+// applications do.
 //
 // The ID token in the answer is not verified here; see the signin package.
-func (c *Client) ExchangeCode(ctx context.Context, code, verifier, redirectURI, resource string) (*Token, error) {
+func (c *Client) ExchangeCode(ctx context.Context, x CodeExchange) (*Token, error) {
 	meta, err := c.Metadata(ctx)
 	if err != nil {
 		return nil, err
 	}
 	form := c.form(false)
-	if resource != "" {
-		form.Set("resource", resource)
+	if x.Resource != "" {
+		form.Set("resource", x.Resource)
 	}
 	form.Set("grant_type", "authorization_code")
-	form.Set("code", code)
-	form.Set("code_verifier", verifier)
-	form.Set("redirect_uri", redirectURI)
+	form.Set("code", x.Code)
+	form.Set("code_verifier", x.Verifier)
+	form.Set("redirect_uri", x.RedirectURI)
 	var tok Token
 	if err := c.post(ctx, meta.TokenEndpoint, form, &tok); err != nil {
 		return nil, err

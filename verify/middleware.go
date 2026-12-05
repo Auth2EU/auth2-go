@@ -93,8 +93,12 @@ func isToken68(s string) bool {
 	return true
 }
 
-// Handler wraps next.
+// Handler wraps next. It panics if m has no Verifier, so that the mistake
+// shows at start-up rather than on the first request.
 func (m *Middleware) Handler(next http.Handler) http.Handler {
+	if m.Verifier == nil {
+		panic("verify: Middleware has no Verifier")
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, err := BearerToken(r)
 		switch {

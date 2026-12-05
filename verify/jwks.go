@@ -55,6 +55,10 @@ type PublicKey struct {
 //     goes away (anyone can send a token with a made-up key id and hang up)
 //     neither cancels it nor holds a lock.
 //   - Keys that could not be refreshed for MaxAge are no longer trusted.
+//
+// Create one with NewJWKS, which sets the durations. In a JWKS built by hand,
+// a zero TTL or MinRefresh means no wait (a fetch whenever it is allowed),
+// which suits tests; a nil Client means a client with FetchTimeout.
 type JWKS struct {
 	URL        string
 	Client     *http.Client
@@ -259,7 +263,11 @@ func (j *JWKS) fetch(ctx context.Context) (map[string]PublicKey, error) {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
-	res, err := j.Client.Do(req)
+	client := j.Client
+	if client == nil {
+		client = &http.Client{}
+	}
+	res, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("fetch jwks: %w", err)
 	}

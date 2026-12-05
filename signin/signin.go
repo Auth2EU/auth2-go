@@ -64,8 +64,13 @@ type Config struct {
 	// keeps a sign-in request for 15 minutes, and 15 more when the user asks
 	// for an emailed link).
 	FlowTTL time.Duration
-	// CookieName is the prefix of the flow cookies; empty means
-	// "auth2_signin". Over https the cookies get the __Host- prefix.
+	// CookieName is the prefix of the flow cookies: letters, digits, "_",
+	// "-" and "."; empty means "auth2_signin". Over https the cookies get the
+	// __Host- prefix. They have Path=/ (which __Host- requires), so they go
+	// with every request to the site while a sign-in is in progress.
+	//
+	// Over plain http (development on localhost) there is no prefix, and
+	// another host of the same site can set a flow cookie for this one.
 	CookieName string
 	// MaxFlows is how many sign-ins may be in progress in one browser;
 	// starting another drops the oldest. Zero means 5.
@@ -103,6 +108,11 @@ func New(cfg Config) (*SignIn, error) {
 	if cfg.CookieName == "" {
 		cfg.CookieName = "auth2_signin"
 	}
+	for _, c := range cfg.CookieName {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.') {
+			return nil, errors.New("signin: CookieName may only have letters, digits, _, - and .")
+		}
+	}
 	if cfg.MaxFlows <= 0 {
 		cfg.MaxFlows = 5
 	}
@@ -130,7 +140,9 @@ type Request struct {
 	// Client.Resource.
 	Resource string
 	// MaxAge asks for a sign-in no older than this (rounded down to whole
-	// seconds); zero leaves it to Auth2.
+	// seconds); zero leaves it to Auth2. Finish refuses an ID token whose
+	// auth_time is missing or older (ErrAuthTime), since the user could
+	// remove max_age from the request.
 	MaxAge time.Duration
 }
 
@@ -141,7 +153,29 @@ type flow struct {
 	Verifier string `json:"v"`
 	ReturnTo string `json:"r"`
 	Resource string `json:"a,omitempty"`
+	MaxAge   int64  `json:"m,omitempty"` // seconds
 	Started  int64  `json:"t"`
+}
+
+// maxFlowCookie is the longest flow cookie value set. Browsers keep cookies
+// of up to about 4 kB; the flow has to stay well below that, and every flow
+// cookie goes with every request while it lives.
+const maxFlowCookie = 2048
+
+// encode returns the cookie value of the flow. A ReturnTo too long to fit is
+// dropped rather than lose the sign-in.
+func (f flow) encode() string {
+	for {
+		var b strings.Builder
+		e := json.NewEncoder(&b)
+		e.SetEscapeHTML(false)
+		_ = e.Encode(f)
+		v := base64.RawURLEncoding.EncodeToString([]byte(strings.TrimSuffix(b.String(), "\n")))
+		if len(v) <= maxFlowCookie || f.ReturnTo == "" {
+			return v
+		}
+		f.ReturnTo = ""
+	}
 }
 
 func randomString(n int) string {
@@ -237,13 +271,13 @@ func (s *SignIn) Begin(w http.ResponseWriter, r *http.Request, req Request) (str
 		}
 	}
 	if req.MaxAge > 0 {
-		q.Set("max_age", fmt.Sprint(int64(req.MaxAge/time.Second)))
+		f.MaxAge = int64(req.MaxAge / time.Second)
+		q.Set("max_age", fmt.Sprint(f.MaxAge))
 	}
 	auth.RawQuery = q.Encode()
 
 	s.dropOldFlows(w, r)
-	raw, _ := json.Marshal(f)
-	s.setCookie(w, s.cookieName(f.State), base64.RawURLEncoding.EncodeToString(raw), int(s.cfg.FlowTTL/time.Second))
+	s.setCookie(w, s.cookieName(f.State), f.encode(), int(s.cfg.FlowTTL/time.Second))
 	return auth.String(), nil
 }
 
@@ -294,6 +328,9 @@ var (
 	// ErrIssuer: the response does not come from the configured issuer
 	// (RFC 9207).
 	ErrIssuer = errors.New("signin: the response is from another issuer")
+	// ErrAuthTime: the sign-in asked for MaxAge, and the ID token does not
+	// show a sign-in that recent.
+	ErrAuthTime = errors.New("signin: the sign-in is older than MaxAge asked")
 )
 
 // Error is an error answer of Auth2 to the authorization request, such as
@@ -375,7 +412,9 @@ func (s *SignIn) Finish(w http.ResponseWriter, r *http.Request) (*Result, error)
 
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	tok, err := s.cfg.Client.ExchangeCode(ctx, code, f.Verifier, s.cfg.RedirectURL, f.Resource)
+	tok, err := s.cfg.Client.ExchangeCode(ctx, auth2.CodeExchange{
+		Code: code, Verifier: f.Verifier, RedirectURI: s.cfg.RedirectURL, Resource: f.Resource,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("signin: code exchange: %w", err)
 	}
@@ -389,6 +428,13 @@ func (s *SignIn) Finish(w http.ResponseWriter, r *http.Request) (*Result, error)
 	idt, err := idv.Verify(ctx, tok.IDToken, f.Nonce)
 	if err != nil {
 		return nil, fmt.Errorf("signin: ID token: %w", err)
+	}
+	if f.MaxAge > 0 {
+		// OpenID Connect Core §3.1.3.7, step 11, with the leeway the
+		// token's other times get.
+		if idt.AuthTime.IsZero() || time.Since(idt.AuthTime) > time.Duration(f.MaxAge)*time.Second+30*time.Second {
+			return nil, ErrAuthTime
+		}
 	}
 	return &Result{IDToken: idt, Token: tok, ReturnTo: f.ReturnTo}, nil
 }
@@ -445,12 +491,22 @@ func (s *SignIn) UserInfo(ctx context.Context, res *Result, v any) error {
 	return json.Unmarshal(raw, v)
 }
 
+// Logout is what to send with a sign-out at Auth2. Every field is optional.
+type Logout struct {
+	// IDTokenHint is the raw ID token of the sign-in
+	// (Result.Token.IDToken), if kept.
+	IDTokenHint string
+	// PostLogoutRedirect is where Auth2 sends the browser afterwards; it
+	// must be registered for the application in Auth2.
+	PostLogoutRedirect string
+	// State is handed back to PostLogoutRedirect.
+	State string
+}
+
 // LogoutURL returns where to send the browser to end the user's Auth2
-// session too (OpenID Connect RP-Initiated Logout). idTokenHint is the raw ID
-// token of the sign-in (Result.Token.IDToken), if kept; postLogoutRedirect,
-// if set, must be registered for the application in Auth2; state is handed
-// back to it. Without an end-session endpoint it returns "".
-func (s *SignIn) LogoutURL(ctx context.Context, idTokenHint, postLogoutRedirect, state string) (string, error) {
+// session too (OpenID Connect RP-Initiated Logout). Without an end-session
+// endpoint it returns "".
+func (s *SignIn) LogoutURL(ctx context.Context, l Logout) (string, error) {
 	meta, err := s.cfg.Client.Metadata(ctx)
 	if err != nil {
 		return "", err
@@ -464,7 +520,7 @@ func (s *SignIn) LogoutURL(ctx context.Context, idTokenHint, postLogoutRedirect,
 	}
 	q := u.Query()
 	q.Set("client_id", s.cfg.Client.ClientID)
-	for k, v := range map[string]string{"id_token_hint": idTokenHint, "post_logout_redirect_uri": postLogoutRedirect, "state": state} {
+	for k, v := range map[string]string{"id_token_hint": l.IDTokenHint, "post_logout_redirect_uri": l.PostLogoutRedirect, "state": l.State} {
 		if v != "" {
 			q.Set(k, v)
 		}
@@ -478,7 +534,7 @@ func (s *SignIn) LogoutURL(ctx context.Context, idTokenHint, postLogoutRedirect,
 // backslash tricks, and control characters are refused, so a return address
 // cannot send the user to another site (open redirect).
 func SafeReturnTo(p, fallback string) string {
-	if p == "" || len(p) > 2048 || p[0] != '/' || strings.HasPrefix(p, "//") || strings.ContainsAny(p, "\\") {
+	if p == "" || len(p) > 1024 || p[0] != '/' || strings.HasPrefix(p, "//") || strings.ContainsAny(p, "\\") {
 		return fallback
 	}
 	for i := 0; i < len(p); i++ {
